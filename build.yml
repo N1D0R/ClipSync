@@ -14,15 +14,15 @@ jobs:
       - name: Install
         run: python -m pip install pillow librosa imageio-ffmpeg numpy "opencv-python<5" pyinstaller
       - name: Build the app
-        run: python -m PyInstaller --noconfirm --onefile --windowed --name Montage --collect-all librosa --collect-all imageio_ffmpeg --collect-data numba --collect-data cv2 montage.py
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name ClipSync --collect-all librosa --collect-all imageio_ffmpeg --collect-data numba --collect-data cv2 ClipSync.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Montage-windows
-          path: dist/Montage.exe
+          name: ClipSync-windows
+          path: dist/ClipSync.exe
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Montage.exe
+          files: dist/ClipSync.exe
 permissions:
   contents: write
