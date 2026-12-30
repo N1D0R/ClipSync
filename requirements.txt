@@ -3,3 +3,4 @@ librosa
 imageio-ffmpeg
 numpy
 opencv-python<5
+customtkinter
