@@ -2,9 +2,10 @@ import functools, json, math, os, random, re, subprocess, tempfile, threading, t
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog
+import customtkinter as ctk
 import imageio_ffmpeg, librosa, numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageStat, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageStat
 try:
     import cv2  # optional: finds faces in videos
 except ImportError:
@@ -22,6 +23,16 @@ EFFECTS = ["Zoom on beat", "Smooth zoom", "Slow drift zoom", "Shake", "Whip pan"
            "Fade in/out", "Crossfade", "White flash", "RGB split", "60 fps",
            "Photo stack", "Rain", "Shoot", "Collage", "Speed ramp"]
 DEFAULT_ON = ["Zoom on beat", "Smooth zoom", "Fade in/out", "60 fps"]
+
+BG, CARD, CARD_HOVER, CARD_LIGHT, ACCENT, ACCENT_HOVER, TEXT, MUTED = (
+    "#0E1016", "#171B24", "#1F2430", "#232938", "#6D5DFC", "#5B4AE6", "#EDEFF5", "#8B93A7")
+STYLE_PRESETS = {  # name: (what it looks like, effects that are on)
+    "Classic": ("Beat zooms and smooth fades", ["Zoom on beat", "Smooth zoom", "Fade in/out", "60 fps"]),
+    "Collage": ("Photos and videos moving together", ["Collage", "Zoom on beat", "Fade in/out", "Crossfade", "60 fps"]),
+    "Cinematic": ("Slow drifting zooms, soft crossfades", ["Slow drift zoom", "Crossfade", "Fade in/out", "60 fps"]),
+    "Chaos": ("Cards, rain and whip pans, loud and fast", ["Photo stack", "Rain", "Shoot", "Collage", "Whip pan",
+                                                          "White flash", "Shake", "Speed ramp", "Zoom on beat", "60 fps"]),
+}
 STYLES = ("Photo stack", "Rain", "Shoot")  # how a photo card arrives, several can be on at once
 STRENGTH = {  # value for the 3 menu choices of every effect that has a menu
     "Zoom on beat": (0.03, 0.06, 0.10),     # zoom size
@@ -321,6 +332,11 @@ def aspect_of(path):  # width / height the video is shown at, turned if the phon
     if re.search(r"rotate\s*:\s*-?(90|270)", text):
         w, h = h, w
     return w / h
+
+def fps_of(path):  # frames per second of the video, 30 if unknown
+    text = subprocess.run([FFMPEG, "-i", str(path)], capture_output=True, text=True, errors="replace").stderr
+    s = re.search(r"Video:.*?(\d+(?:\.\d+)?) fps", text)
+    return float(s[1]) if s else 30.0
 
 def probe(path):  # length in seconds and whether the video has sound
     text = subprocess.run([FFMPEG, "-i", str(path)], capture_output=True, text=True, errors="replace").stderr
@@ -688,36 +704,95 @@ def render(folder, audio, size, sort, start, end, out, progress, effects=None, a
     progress(1, "Exporting")
     return n, found
 
-PREVIEW = (360, 202)  # size of the picture in the trim window
+PREVIEW = (480, 270)  # size of the picture in the trim window
 PREVIEW_FPS = 25
 
-def trim_window(root, folder, trims, note):  # pick the parts of every video that may be used, with a playing preview
+def popup(parent, title, text):  # a styled message instead of the plain system box
+    win = ctk.CTkToplevel(parent)
+    win.title(title)
+    win.geometry("440x230")
+    win.configure(fg_color=BG)
+    win.transient(parent)
+    ctk.CTkLabel(win, text=title, font=ctk.CTkFont(size=18, weight="bold"), text_color=TEXT).pack(anchor="w", padx=24, pady=(22, 6))
+    ctk.CTkLabel(win, text=text, text_color=MUTED, wraplength=390, justify="left").pack(anchor="w", padx=24)
+    ctk.CTkButton(win, text="OK", width=110, fg_color=ACCENT, hover_color=ACCENT_HOVER, command=win.destroy).pack(
+        side="right", padx=24, pady=20)
+
+def help_window(parent):  # the explanation of every part, in the same style as the rest
+    win = ctk.CTkToplevel(parent)
+    win.title("ClipSync help")
+    win.geometry("620x700")
+    win.configure(fg_color=BG)
+    win.transient(parent)
+    ctk.CTkLabel(win, text="How ClipSync works", font=ctk.CTkFont(size=20, weight="bold"), text_color=TEXT).pack(
+        anchor="w", padx=24, pady=(22, 8))
+    box = ctk.CTkTextbox(win, fg_color=CARD, text_color=TEXT, corner_radius=16, wrap="word", font=ctk.CTkFont(size=13))
+    box.pack(fill="both", expand=True, padx=24, pady=(0, 12))
+    box.insert("1.0", HELP + "\n\nTrim window: Space plays or pauses, I marks the start and O the end of a part, "
+               "the arrow keys step one frame (Shift + arrows: one second), drag the grey strip on top to move through the video, right-click removes a part.")
+    box.configure(state="disabled")
+    ctk.CTkButton(win, text="Close", width=120, fg_color=ACCENT, hover_color=ACCENT_HOVER, command=win.destroy).pack(
+        anchor="e", padx=24, pady=(0, 20))
+
+def trim_window(root, folder, trims, note):  # pick the parts of each video that may be used, with a smooth preview
     videos = sorted((p for p in Path(folder).iterdir() if p.suffix.lower() in VIDEO_EXT), key=by_name) if folder else []
     if not videos:
-        return messagebox.showinfo("Trim videos", "Pick a folder with videos first.")
-    win = tk.Toplevel(root)
+        return popup(root, "No videos", "Pick a folder with videos first.")
+    win = ctk.CTkToplevel(root)
     win.title("Trim videos")
+    win.geometry("1040x680")
+    win.minsize(980, 620)
+    win.configure(fg_color=BG)
     win.transient(root)
-    W, PAD = 640, 20
+    W, PAD = 700, 20
     FW, FH = PREVIEW
     length = {p: probe(p)[0] or 1 for p in videos}
+    frame_len = {p: 1 / fps_of(p) for p in videos}  # one frame of each video, for the arrow keys
     cur = {"p": videos[0], "proc": None, "pos": 0.0, "seek": 0.0, "clock": 0.0, "playing": False, "want": None,
-           "last": 0.0, "drag": None, "show": True, "n": 0, "img": None, "closed": False}
+           "last": 0.0, "drag": None, "show": True, "n": 0, "closed": False, "in": None, "img": None}
     mark = lambda t: f"{int(t // 60)}:{int(t % 60):02d}"
     x_of = lambda t: PAD + t / length[cur["p"]] * W
     t_of = lambda x: min(max((x - PAD) / W, 0), 1) * length[cur["p"]]
     parts = lambda: trims.get(cur["p"], [])
 
-    box = tk.Listbox(win, width=28, height=16, exportselection=False)
-    right = tk.Frame(win)
-    holder = tk.Frame(right, width=FW, height=FH, bg="black")
-    holder.pack_propagate(False)
-    picture = tk.Label(holder, bg="black")
-    picture.pack(expand=True)
-    title, when = tk.Label(right, font=("TkDefaultFont", 10, "bold")), tk.Label(right)
-    play = tk.Button(right, text="Play", width=8)
-    info = tk.Label(right, wraplength=W)
-    bar = tk.Canvas(right, width=W + 2 * PAD, height=74, bg="#202020", highlightthickness=0)
+    side = ctk.CTkScrollableFrame(win, width=250, fg_color=CARD, corner_radius=16)
+    side.pack(side="left", fill="y", padx=(18, 0), pady=18)
+    box = ctk.CTkFrame(win, fg_color=CARD, corner_radius=16)
+    box.pack(side="left", fill="both", expand=True, padx=18, pady=18)
+    buttons = {}
+    for p in videos:
+        buttons[p] = ctk.CTkButton(side, text=p.name, anchor="w", height=46, corner_radius=10, fg_color=CARD_LIGHT,
+                                   hover_color=ACCENT_HOVER, text_color=TEXT, command=lambda p=p: select(p))
+        buttons[p].pack(fill="x", padx=8, pady=3)
+    title_label = ctk.CTkLabel(box, text="", font=ctk.CTkFont(size=17, weight="bold"), text_color=TEXT)
+    title_label.pack(anchor="w", padx=22, pady=(18, 10))
+    screen = ctk.CTkLabel(box, text="", width=FW, height=FH, fg_color="#000000", corner_radius=14)
+    screen.pack(padx=22)
+    controls = ctk.CTkFrame(box, fg_color="transparent")
+    controls.pack(fill="x", padx=22, pady=12)
+    play_button = ctk.CTkButton(controls, text="Play", width=110, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                command=lambda: toggle())
+    play_button.pack(side="left")
+    when_label = ctk.CTkLabel(controls, text="", text_color=MUTED, width=120)
+    when_label.pack(side="left", padx=14)
+    ctk.CTkButton(controls, text="Mark start  (I)", width=120, fg_color=CARD_LIGHT, hover_color=CARD_HOVER,
+                  command=lambda: mark_in()).pack(side="left", padx=4)
+    ctk.CTkButton(controls, text="Mark end  (O)", width=120, fg_color=CARD_LIGHT, hover_color=CARD_HOVER,
+                  command=lambda: mark_out()).pack(side="left", padx=4)
+    ctk.CTkButton(controls, text="Done", width=100, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                  command=lambda: close()).pack(side="right")
+    timeline = tk.Canvas(box, width=W + 2 * PAD, height=92, bg=CARD, highlightthickness=0)
+    timeline.pack(padx=22)
+    info_label = ctk.CTkLabel(box, text="", text_color=MUTED, wraplength=W + 40, justify="left")
+    info_label.pack(anchor="w", padx=22, pady=(8, 4))
+    actions = ctk.CTkFrame(box, fg_color="transparent")
+    actions.pack(fill="x", padx=22, pady=(4, 6))
+    ctk.CTkButton(actions, text="Clear this video", width=150, fg_color=CARD_LIGHT, hover_color=CARD_HOVER,
+                  command=lambda: clear(False)).pack(side="left")
+    ctk.CTkButton(actions, text="Clear all", width=110, fg_color=CARD_LIGHT, hover_color=CARD_HOVER,
+                  command=lambda: clear(True)).pack(side="left", padx=8)
+    ctk.CTkLabel(actions, text="Space play  ·  I / O mark a part  ·  arrows step a frame  ·  right-click removes",
+                 text_color=MUTED).pack(side="left", padx=12)
 
     def stop():  # stop decoding the preview
         if cur["proc"]:
@@ -726,7 +801,7 @@ def trim_window(root, folder, trims, note):  # pick the parts of every video tha
             cur["proc"].wait()
             cur["proc"] = None
 
-    def seek(t):  # decode the preview from second t, one picture is shown at once
+    def seek(t):  # decode the preview from second t
         stop()
         cur.update(seek=t, pos=t, clock=time.time(), n=0, show=True)
         cur["proc"] = subprocess.Popen([FFMPEG, "-v", "error", "-ss", str(t), "-i", str(cur["p"]), "-an", "-vf",
@@ -737,31 +812,53 @@ def trim_window(root, folder, trims, note):  # pick the parts of every video tha
     def toggle():  # play or pause, the sound is not played here
         if cur["playing"]:
             cur["playing"] = False
-            play.config(text="Play")
+            play_button.configure(text="Play")
             stop()
         else:
             if cur["pos"] >= length[cur["p"]] - 0.2:
                 cur["pos"] = 0.0
             cur["playing"] = True
-            play.config(text="Pause")
+            play_button.configure(text="Pause")
             seek(cur["pos"])
 
-    play.config(command=toggle)
+    def step(delta):  # arrow keys move the playhead, Shift + arrows one second; stepping pauses the video
+        if cur["playing"]:
+            toggle()
+        cur["pos"] = cur["want"] = min(max(cur["pos"] + delta, 0), length[cur["p"]])
 
-    def tick():  # runs 25 times a second, moves the picture and the red playhead line
+    def mark_in():  # start of a part, at the playhead
+        cur["in"] = cur["pos"]
+        draw()
+
+    def mark_out():  # end of the part, the part is kept if it is long enough
+        if cur["in"] is None:
+            return info_label.configure(text="Press I first to mark where the part starts.")
+        a, b = sorted((cur["in"], cur["pos"]))
+        cur["in"] = None
+        if b - a >= 0.3:
+            trims.setdefault(cur["p"], []).append([a, b])
+            tidy()
+        else:
+            draw()
+
+    def draw_head():  # the playhead, a thin white line
+        timeline.delete("head")
+        x = x_of(cur["pos"])
+        timeline.create_line(x, 0, x, 72, fill="white", width=2, tags="head")
+        timeline.create_oval(x - 4, 0, x + 4, 8, fill="white", outline="", tags="head")
+
+    def tick():  # about 30 times a second: moves the picture and the playhead
         if cur["closed"]:
             return
         now = time.time()
-        if cur["want"] is not None and now - cur["last"] > 0.15:  # scrubbing, decode at the new place
+        if cur["want"] is not None and now - cur["last"] > 0.12:  # scrubbing, decode at the new place
             cur["last"], t, cur["want"] = now, cur["want"], None
             seek(t)
-            if cur["playing"]:
-                cur["clock"] = now
         if cur["playing"]:
             cur["pos"] = cur["seek"] + (now - cur["clock"])
             if cur["pos"] >= length[cur["p"]]:
                 cur["playing"] = False
-                play.config(text="Play")
+                play_button.configure(text="Play")
                 stop()
                 cur["pos"] = length[cur["p"]]
             cur["show"] = True
@@ -774,38 +871,41 @@ def trim_window(root, folder, trims, note):  # pick the parts of every video tha
                     break
                 raw, cur["n"] = chunk, cur["n"] + 1
             if raw:
-                cur["img"] = ImageTk.PhotoImage(Image.frombytes("RGB", (FW, FH), raw))
-                picture.config(image=cur["img"])
+                cur["img"] = ctk.CTkImage(light_image=Image.frombytes("RGB", (FW, FH), raw), size=(FW, FH))
+                screen.configure(image=cur["img"])
             cur["show"] = cur["playing"]
-        bar.delete("head")
-        x = x_of(cur["pos"])
-        bar.create_line(x, 0, x, 72, fill="#ff4d4d", width=2, tags="head")
-        when.config(text=f"{mark(cur['pos'])} / {mark(length[cur['p']])}")
-        win.after(40, tick)
+        draw_head()
+        when_label.configure(text=f"{mark(cur['pos'])} / {mark(length[cur['p']])}")
+        win.after(33, tick)
 
-    def draw():
-        bar.delete("all")
+    def draw():  # the timeline: the strip, the parts, the start marker and the time ticks
+        timeline.delete("all")
         d = length[cur["p"]]
-        step = next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800) if d / s <= 12), 3600)
-        bar.create_rectangle(PAD, 2, PAD + W, 10, fill="#4a4a4a", outline="")  # grey strip on top: click or drag to move
-        bar.create_rectangle(PAD, 14, PAD + W, 46, fill="#3a3a3a", outline="")
+        step_s = next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800) if d / s <= 14), 3600)
+        timeline.create_rectangle(PAD, 4, PAD + W, 12, fill=CARD_HOVER, outline="")  # grey strip on top: move through
+        timeline.create_rectangle(PAD, 22, PAD + W, 62, fill=CARD_LIGHT, outline="")
         for a, b in parts():
-            bar.create_rectangle(x_of(a), 14, x_of(b), 46, fill="#3b9cff", outline="white")
+            timeline.create_rectangle(x_of(a), 22, x_of(b), 62, fill=ACCENT, outline="")
             for x in (x_of(a), x_of(b)):
-                bar.create_rectangle(x - 2, 10, x + 2, 50, fill="white", outline="")
-        for t in range(0, int(d) + 1, step):
-            bar.create_line(x_of(t), 50, x_of(t), 54, fill="#888")
-            bar.create_text(x_of(t), 64, text=mark(t), fill="#aaa", font=("TkDefaultFont", 8))
-        title.config(text=cur["p"].name)
-        info.config(text="Nothing selected: the whole video is used" if not parts() else
-                    "Used: " + ", ".join(f"{mark(a)} to {mark(b)}" for a, b in sorted(parts()))
-                    + f" ({sum(b - a for a, b in parts()):.0f} sec)")
+                timeline.create_rectangle(x - 2, 16, x + 2, 68, fill="white", outline="")
+        if cur["in"] is not None:
+            timeline.create_line(x_of(cur["in"]), 14, x_of(cur["in"]), 70, fill="#4ADE80", width=3)
+        for t in range(0, int(d) + 1, step_s):
+            x = x_of(t)
+            timeline.create_line(x, 72, x, 76, fill="#5A6172")
+            timeline.create_text(x, 86, text=mark(t), fill=MUTED, font=("Segoe UI", 8))
+        title_label.configure(text=cur["p"].name)
+        used = parts()
+        info_label.configure(text="Nothing selected: the whole video is used" if not used else
+                             "Used: " + ", ".join(f"{mark(a)} to {mark(b)}" for a, b in sorted(used))
+                             + f"   ({sum(b - a for a, b in used):.0f} sec)")
+        draw_head()
 
-    def refresh():  # the list with a star at the videos that have parts
-        box.delete(0, "end")
-        for p in videos:
-            box.insert("end", f"{'* ' if p in trims else '   '}{p.name}")
-        box.selection_set(videos.index(cur["p"]))
+    def refresh():  # the list on the left with the number of parts per video
+        for p, b in buttons.items():
+            count = len(trims.get(p, []))
+            b.configure(text=p.name + (f"   {count} part{'s' if count > 1 else ''}" if count else ""),
+                        fg_color=ACCENT if p == cur["p"] else CARD_LIGHT)
         note.set(f"{len(trims)} trimmed" if trims else "")
         draw()
 
@@ -822,16 +922,15 @@ def trim_window(root, folder, trims, note):  # pick the parts of every video tha
             trims.pop(cur["p"], None)
         refresh()
 
-    def press(e):
+    def press(e):  # on the grey strip: move the playhead, on the bar: make or change a part
         t = t_of(e.x)
-        if e.y < 12:  # grey strip: move through the video
-            cur["drag"], cur["want"] = "scrub", t
-            cur["pos"] = t
+        if e.y < 16:
+            cur.update(drag="scrub", want=t, pos=t)
             return
         for r in parts():
-            if abs(e.x - x_of(r[0])) <= 7:
+            if abs(e.x - x_of(r[0])) <= 8:
                 cur["drag"] = ("a", r, 0)
-            elif abs(e.x - x_of(r[1])) <= 7:
+            elif abs(e.x - x_of(r[1])) <= 8:
                 cur["drag"] = ("b", r, 0)
             elif r[0] < t < r[1]:
                 cur["drag"] = ("move", r, t - r[0])
@@ -865,7 +964,7 @@ def trim_window(root, folder, trims, note):  # pick the parts of every video tha
     def release(e):
         if cur["drag"] == "scrub":
             cur["drag"] = None
-            cur["want"] = t_of(e.x)  # the last place is always decoded
+            cur["want"] = t_of(e.x)
         elif cur["drag"]:
             cur["drag"] = None
             tidy()
@@ -875,57 +974,53 @@ def trim_window(root, folder, trims, note):  # pick the parts of every video tha
         trims[cur["p"]] = [r for r in parts() if not r[0] <= t <= r[1]]
         tidy()
 
-    def select(_):
-        if box.curselection():
-            stop()
-            cur.update(p=videos[box.curselection()[0]], playing=False, pos=0.0)
-            play.config(text="Play")
-            draw()
-            seek(0.0)
+    def select(p):  # another video: its own parts, from the start
+        stop()
+        cur.update(p=p, playing=False, pos=0.0)
+        cur["in"] = None
+        play_button.configure(text="Play")
+        refresh()
+        seek(0.0)
 
     def clear(everything):
         if everything:
             trims.clear()
         trims.pop(cur["p"], None)
+        cur["in"] = None
         refresh()
 
     def close():
         cur["closed"] = True
         stop()
+        note.set(f"{len(trims)} trimmed" if trims else "")
         win.destroy()
 
-    bar.bind("<Button-1>", press)
-    bar.bind("<B1-Motion>", drag)
-    bar.bind("<ButtonRelease-1>", release)
+    timeline.bind("<Button-1>", press)
+    timeline.bind("<B1-Motion>", drag)
+    timeline.bind("<ButtonRelease-1>", release)
     for button in ("<Button-2>", "<Button-3>"):
-        bar.bind(button, remove)
-    box.bind("<<ListboxSelect>>", select)
+        timeline.bind(button, remove)
+    win.bind("<space>", lambda e: toggle())
+    win.bind("i", lambda e: mark_in())
+    win.bind("o", lambda e: mark_out())
+    win.bind("<Left>", lambda e: step(-frame_len[cur["p"]]))
+    win.bind("<Right>", lambda e: step(frame_len[cur["p"]]))
+    win.bind("<Shift-Left>", lambda e: step(-1))
+    win.bind("<Shift-Right>", lambda e: step(1))
     win.protocol("WM_DELETE_WINDOW", close)
-    buttons = tk.Frame(right)
-    for text, command in (("Clear this video", lambda: clear(False)), ("Clear all", lambda: clear(True)), ("Done", close)):
-        tk.Button(buttons, text=text, command=command).pack(side="left", padx=4)
-    box.pack(side="left", fill="y", padx=8, pady=8)
-    right.pack(side="left", padx=8, pady=8)
-    holder.pack()
-    title.pack()
-    row = tk.Frame(right)
-    play.pack(in_=row, side="left")
-    when.pack(in_=row, side="left", padx=10)
-    row.pack(pady=4)
-    bar.pack()
-    tk.Label(right, text="Red line = playhead. Drag the grey strip on top to move through the video. Drag the blue bar to select parts. Right-click removes a part.",
-             wraplength=W).pack()
-    info.pack(pady=4)
-    buttons.pack()
+    win.after(150, win.focus_force)
     refresh()
     seek(0.0)
-    cur["playing"] = False
     tick()
 
 def main():
-    root = tk.Tk()
-    root.title("Montage maker")
-    folder, audio = tk.StringVar(), tk.StringVar()
+    ctk.set_appearance_mode("dark")
+    root = ctk.CTk()
+    root.title("ClipSync")
+    root.geometry("1040x740")
+    root.minsize(980, 700)
+    root.configure(fg_color=BG)
+    folder, audio, audio_name, media_info = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar(value="Choose a photo folder")
     shape, photo_order, video_order = tk.StringVar(value="9:16"), tk.StringVar(value="Name"), tk.StringVar(value="Name")
     start, end = tk.StringVar(value="0:00"), tk.StringVar(value="1:00")
     ticks = {name: tk.BooleanVar(value=name in DEFAULT_ON) for name in EFFECTS}
@@ -934,29 +1029,67 @@ def main():
     enh, vig, chaos, lap = tk.DoubleVar(value=0), tk.DoubleVar(value=0), tk.DoubleVar(value=70), tk.DoubleVar(value=40)
     ref, ref_name, view = tk.StringVar(), tk.StringVar(), {}
     speed, photo_bpm = tk.StringVar(value="Auto"), tk.StringVar()
-    mute, clip_sec, status = tk.BooleanVar(value=True), tk.StringVar(value="2"), tk.StringVar()
+    mute, clip_sec, status = tk.BooleanVar(value=True), tk.StringVar(value="2"), tk.StringVar(value="Pick a folder and a song to start")
     quality = tk.StringVar(value="Medium")
     fade_in, fade_out = tk.StringVar(value="0.7"), tk.StringVar(value="0.7")
     clock = {"label": None, "start": 0, "last": 0}
     trims, trim_note = {}, tk.StringVar()  # video -> [[start, end], ...] the parts that may be used
+    audio.trace_add("write", lambda *_: audio_name.set(os.path.basename(audio.get())))
+
+    def card(parent):
+        return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=16)
+
+    def heading(parent, text):
+        ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(size=16, weight="bold"), text_color=TEXT).pack(
+            anchor="w", padx=18, pady=(16, 6))
+
+    def line(parent):
+        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame.pack(fill="x", padx=18, pady=(0, 16))
+        return frame
+
+    def hint(parent, text):
+        return ctk.CTkLabel(parent, text=text, text_color=MUTED)
+
+    def secondary(parent, text, command, width=None):
+        return ctk.CTkButton(parent, text=text, command=command, width=width or 140, fg_color=CARD_LIGHT,
+                             hover_color=CARD_HOVER, text_color=TEXT)
+
+    def pick_folder():
+        chosen = filedialog.askdirectory()
+        if chosen:
+            folder.set(chosen)
+
+    def count_media(*_):  # how many photos and videos the folder has, other folder means other trims
+        trims.clear()
+        trim_note.set("")
+        path = Path(folder.get()) if folder.get() else None
+        if path and path.is_dir():
+            files = list(path.iterdir())
+            photos = sum(p.suffix.lower() in PHOTO_EXT for p in files)
+            videos = sum(p.suffix.lower() in VIDEO_EXT for p in files)
+            media_info.set(f"{path.name}: {photos} photos, {videos} videos")
+
+    folder.trace_add("write", count_media)
 
     def pick_audio():
-        audio.set(filedialog.askopenfilename() or "")
-        bpm.set("")  # a new song has a new BPM
+        chosen = filedialog.askopenfilename()
+        if chosen:
+            audio.set(chosen)
+            bpm.set("")  # a new song has a new BPM
 
     def check_bpm():
         if not audio.get():
-            return messagebox.showerror("Error", "Pick an audio file first.")
+            return popup(root, "Oops", "Pick an audio file first.")
         try:
-            root.title("Checking BPM...")
+            status.set("Checking BPM...")
             root.update()
             bpm.set(f"{detect_bpm(audio.get(), to_seconds(start.get()), to_seconds(end.get())):.1f}")
+            status.set("BPM found. You can still type your own.")
         except Exception as error:
-            messagebox.showerror("Error", str(error))
-        finally:
-            root.title("Montage maker")
+            popup(root, "Oops", str(error))
 
-    def photo_row():  # pick one photo and how long it stays
+    def photo_row(parent, text):  # a photo that is always used first or last, with how long it stays
         path, name, hold = tk.StringVar(), tk.StringVar(), tk.StringVar()
 
         def pick():
@@ -969,22 +1102,14 @@ def main():
             path.set("")
             name.set("")
 
-        row = tk.Frame(root)
-        for widget in (tk.Button(row, text="Pick", command=pick), tk.Label(row, textvariable=name, width=12, anchor="w"),
-                       tk.Label(row, text="Hold (sec)"), tk.Entry(row, textvariable=hold, width=5),
-                       tk.Button(row, text="X", command=clear)):
-            widget.pack(side="left", padx=2)
-        return row, path, hold
-
-    first_row, first, first_hold = photo_row()
-    last_row, last, last_hold = photo_row()
-
-    def path_row(text, command, var):  # button with the picked name next to it
-        name, row = tk.StringVar(), tk.Frame(root)
-        var.trace_add("write", lambda *_: name.set(os.path.basename(var.get())))
-        tk.Button(row, text=text, command=command).pack(side="left")
-        tk.Label(row, textvariable=name, width=24, anchor="w").pack(side="left", padx=6)
-        return row
+        row = line(parent)
+        ctk.CTkLabel(row, text=text, width=95, anchor="w", text_color=TEXT).pack(side="left")
+        secondary(row, "Pick", pick, 80).pack(side="left")
+        ctk.CTkLabel(row, textvariable=name, text_color=MUTED, width=170, anchor="w").pack(side="left", padx=10)
+        ctk.CTkLabel(row, text="Hold (sec)", text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(row, textvariable=hold, width=70).pack(side="left", padx=8)
+        secondary(row, "Clear", clear, 80).pack(side="left")
+        return path, hold
 
     def show_preview():  # the reference photo before (left) and after (right) the photo settings
         view["job"] = None
@@ -1000,21 +1125,22 @@ def main():
             base = view["base"]
             after = look(base, enh.get() / 100, vig.get() / 100)
         except Exception as error:
-            return messagebox.showerror("Error", str(error))
+            return popup(root, "Oops", str(error))
         pw = 260
         pair = Image.new("RGB", (pw * 2 + 10, pw * size[1] // size[0]), "white")
         for x, img in ((0, base), (pw + 10, after)):
             pair.paste(img.resize((pw, pair.height), Image.LANCZOS), (x, 0))
         if not (view.get("win") and view["win"].winfo_exists()):
-            root.update_idletasks()
-            view["win"] = tk.Toplevel(root)
+            view["win"] = ctk.CTkToplevel(root)
             view["win"].title("Preview")
+            view["win"].configure(fg_color=BG)
             view["win"].geometry(f"+{root.winfo_x() + root.winfo_width() + 10}+{root.winfo_y()}")
-            tk.Label(view["win"], text="Left: original, right: with your settings").pack()
-            view["label"] = tk.Label(view["win"])
-            view["label"].pack()
-        view["image"] = ImageTk.PhotoImage(pair)  # keep a reference or the picture disappears
-        view["label"].config(image=view["image"])
+            ctk.CTkLabel(view["win"], text="Left: original, right: with your settings", text_color=MUTED).pack(
+                padx=20, pady=(16, 8))
+            view["label"] = ctk.CTkLabel(view["win"], text="")
+            view["label"].pack(padx=20, pady=(0, 20))
+        view["image"] = ctk.CTkImage(light_image=pair, size=pair.size)  # keep a reference or the picture disappears
+        view["label"].configure(image=view["image"])
 
     def soon(*_):  # redraw the preview shortly after the last change
         if view.get("job"):
@@ -1031,14 +1157,6 @@ def main():
                 view["win"].lift()
 
     shape.trace_add("write", soon)
-    ref_row = tk.Frame(root)
-    tk.Button(ref_row, text="Pick reference", command=pick_ref).pack(side="left")
-    tk.Label(ref_row, textvariable=ref_name, width=20, anchor="w").pack(side="left", padx=6)
-    slider_row = tk.Frame(root)
-    for text, var, command in (("Enhance", enh, soon), ("Vignette", vig, soon), ("Stack randomness", chaos, None),
-                               ("Collage overlap", lap, None)):
-        tk.Scale(slider_row, from_=0, to=100, orient="horizontal", length=150, label=text, variable=var,
-                 command=command).pack(side="left", padx=4)
 
     def show(fraction, label):  # progress bar and the estimated time left
         now = time.time()
@@ -1047,7 +1165,7 @@ def main():
         if fraction < 1 and now - clock["last"] < 0.2:
             return
         clock["last"] = now
-        bar["value"] = fraction * 100
+        bar.set(fraction)
         left = (now - clock["start"]) * (1 - fraction) / fraction if fraction > 0.02 else 0
         text = f"{label}: {fraction * 100:.0f}%"
         if left >= 1:
@@ -1056,17 +1174,25 @@ def main():
         status.set(text)
         root.update()
 
+    def apply_style(name):  # sets the effects of a style, the other settings stay as they are
+        desc, on = STYLE_PRESETS[name]
+        for n in EFFECTS:
+            ticks[n].set(n in on)
+        chaos.set(90 if name == "Chaos" else 70)
+        status.set(f"{name}: {desc}")
+
     def save_preset():  # every setting, and the trimmed parts by video file name
-        out = filedialog.asksaveasfilename(defaultextension=".json", initialfile="montage_preset.json",
+        out = filedialog.asksaveasfilename(defaultextension=".json", initialfile="clipsync_preset.json",
                                            filetypes=[("Preset", "*.json")])
         if not out:
             return
-        data = {"folder": folder.get(), "audio": audio.get(), "shape": shape.get(), "photo_order": photo_order.get(), "video_order": video_order.get(),
-                "start": start.get(), "end": end.get(), "bpm": bpm.get(), "speed": speed.get(), "photo_bpm": photo_bpm.get(),
-                "mute": mute.get(), "clip_sec": clip_sec.get(), "quality": quality.get(), "fade_in": fade_in.get(), "fade_out": fade_out.get(), "enh": enh.get(), "vig": vig.get(), "chaos": chaos.get(),
-                "overlap": lap.get(), "effects": {n: v.get() for n, v in ticks.items()},
-                "levels": {n: v.get() for n, v in levels.items()}, "first": first.get(), "last": last.get(),
-                "first_hold": first_hold.get(), "last_hold": last_hold.get(),
+        data = {"folder": folder.get(), "audio": audio.get(), "shape": shape.get(), "photo_order": photo_order.get(),
+                "video_order": video_order.get(), "start": start.get(), "end": end.get(), "bpm": bpm.get(),
+                "speed": speed.get(), "photo_bpm": photo_bpm.get(), "mute": mute.get(), "clip_sec": clip_sec.get(),
+                "quality": quality.get(), "fade_in": fade_in.get(), "fade_out": fade_out.get(), "enh": enh.get(),
+                "vig": vig.get(), "chaos": chaos.get(), "overlap": lap.get(),
+                "effects": {n: v.get() for n, v in ticks.items()}, "levels": {n: v.get() for n, v in levels.items()},
+                "first": first.get(), "last": last.get(), "first_hold": first_hold.get(), "last_hold": last_hold.get(),
                 "trims": {p.name: v for p, v in trims.items()}}
         Path(out).write_text(json.dumps(data, indent=1), encoding="utf-8")
         status.set(f"Preset saved: {os.path.basename(out)}")
@@ -1076,10 +1202,11 @@ def main():
         if not path:
             return
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        for var, key in ((shape, "shape"), (photo_order, "photo_order"), (video_order, "video_order"), (start, "start"), (end, "end"), (bpm, "bpm"), (speed, "speed"),
-                         (photo_bpm, "photo_bpm"), (mute, "mute"), (clip_sec, "clip_sec"), (quality, "quality"), (fade_in, "fade_in"), (fade_out, "fade_out"), (enh, "enh"), (vig, "vig"),
-                         (chaos, "chaos"), (lap, "overlap"), (audio, "audio"), (first, "first"), (last, "last"),
-                         (first_hold, "first_hold"), (last_hold, "last_hold")):
+        for var, key in ((shape, "shape"), (photo_order, "photo_order"), (video_order, "video_order"), (start, "start"),
+                         (end, "end"), (bpm, "bpm"), (speed, "speed"), (photo_bpm, "photo_bpm"), (mute, "mute"),
+                         (clip_sec, "clip_sec"), (quality, "quality"), (fade_in, "fade_in"), (fade_out, "fade_out"),
+                         (enh, "enh"), (vig, "vig"), (chaos, "chaos"), (lap, "overlap"), (audio, "audio"),
+                         (first, "first"), (last, "last"), (first_hold, "first_hold"), (last_hold, "last_hold")):
             if key in data:
                 var.set(data[key])
         for name, on in data.get("effects", {}).items():
@@ -1097,15 +1224,15 @@ def main():
 
     def create():
         if not folder.get() or not audio.get():
-            return messagebox.showerror("Error", "Pick a photo folder and an audio file first.")
-        out = filedialog.asksaveasfilename(defaultextension=".mp4", initialfile="montage.mp4",
+            return popup(root, "Oops", "Pick a photo folder and an audio file first.")
+        out = filedialog.asksaveasfilename(defaultextension=".mp4", initialfile="clipsync.mp4",
                                            filetypes=[("MP4 video", "*.mp4")])
         if not out:
             return
         if os.path.abspath(out) == os.path.abspath(audio.get()):
-            return messagebox.showerror("Error", "Don't save over your audio file.")
-        button.config(state="disabled")
-        bar["value"] = 0
+            return popup(root, "Oops", "Don't save over your audio file.")
+        button.configure(state="disabled")
+        bar.set(0)
         status.set("")
         try:
             if speed.get() == "Own" and not photo_bpm.get().strip():
@@ -1120,80 +1247,152 @@ def main():
                    first.get() or None, last.get() or None, hold(first_hold), hold(last_hold), enh.get() / 100, chaos.get() / 100, vig.get() / 100,
                    mute.get(), max(float(clip_sec.get().strip().replace(",", ".") or 2), 0.3),
                    {p: [tuple(r) for r in v] for p, v in trims.items()}, lap.get() / 100, QUALITY[quality.get()], hold(fade_in), hold(fade_out))
-            messagebox.showinfo("Done", f"Saved: {out}\nPhotos and video parts used: {used} (files found: {found})")
-            status.set("Done")
+            popup(root, "Done", f"Saved: {out}\nPhotos and video parts used: {used} (files found: {found})")
+            status.set("Done. Your ClipSync video is ready.")
         except Exception as error:
-            messagebox.showerror("Error", str(error))
+            popup(root, "Oops", str(error))
         finally:
-            button.config(state="normal")
-            root.title("Montage maker")
+            button.configure(state="normal")
 
-    bpm_row, speed_row = tk.Frame(root), tk.Frame(root)
-    tk.Entry(bpm_row, textvariable=bpm, width=8).pack(side="left")
-    tk.Button(bpm_row, text="Check BPM", command=check_bpm).pack(side="left", padx=8)
-    for choice in ("Auto", "Own"):
-        tk.Radiobutton(speed_row, text=choice, variable=speed, value=choice).pack(side="left")
-    tk.Entry(speed_row, textvariable=photo_bpm, width=8).pack(side="left")
+    # ---- header, bottom bar and tabs
+    head = ctk.CTkFrame(root, fg_color="transparent")
+    head.pack(fill="x", padx=26, pady=(18, 0))
+    ctk.CTkLabel(head, text="ClipSync", font=ctk.CTkFont(size=28, weight="bold"), text_color=TEXT).pack(side="left")
+    hint(head, "   Automatic photo and video edits, set it and create").pack(side="left", pady=(10, 0))
+    secondary(head, "?", lambda: help_window(root), 40).pack(side="right")
 
-    format_row, video_row, sort_row = tk.Frame(root), tk.Frame(root), tk.Frame(root)
-    tk.OptionMenu(format_row, shape, "9:16", "1:1").pack(side="left")
-    tk.Label(sort_row, text="Photos").pack(side="left")
-    tk.OptionMenu(sort_row, photo_order, *SORTS).pack(side="left", padx=(4, 16))
-    tk.Label(sort_row, text="Videos").pack(side="left")
-    tk.OptionMenu(sort_row, video_order, *SORTS).pack(side="left", padx=4)
-    tk.Checkbutton(video_row, text="Mute videos", variable=mute).pack(side="left")
-    tk.Label(video_row, text="Clip (sec)").pack(side="left", padx=(16, 4))
-    tk.Entry(video_row, textvariable=clip_sec, width=5).pack(side="left")
-    tk.Button(video_row, text="Trim videos...", command=lambda: trim_window(root, folder.get(), trims, trim_note)).pack(
-        side="left", padx=(16, 4))
-    tk.Label(video_row, textvariable=trim_note).pack(side="left")
-    folder.trace_add("write", lambda *_: (trims.clear(), trim_note.set("")))  # other folder, other videos
+    bottom = card(root)
+    bottom.pack(fill="x", padx=24, pady=(10, 18), side="bottom")
+    button = ctk.CTkButton(bottom, text="Create ClipSync", width=200, height=44, corner_radius=12, fg_color=ACCENT,
+                           hover_color=ACCENT_HOVER, font=ctk.CTkFont(size=15, weight="bold"), command=create)
+    button.pack(side="right", padx=16, pady=14)
+    bar = ctk.CTkProgressBar(bottom, width=280, progress_color=ACCENT)
+    bar.set(0)
+    bar.pack(side="right", padx=8)
+    ctk.CTkLabel(bottom, textvariable=status, text_color=MUTED).pack(side="left", padx=18)
 
-    fade_row = tk.Frame(root)
-    tk.Label(fade_row, text="Fade in").pack(side="left")
-    tk.Entry(fade_row, textvariable=fade_in, width=5).pack(side="left", padx=(4, 16))
-    tk.Label(fade_row, text="Fade out").pack(side="left")
-    tk.Entry(fade_row, textvariable=fade_out, width=5).pack(side="left", padx=4)
-    tk.Label(fade_row, text="sec (needs Fade in/out ticked)").pack(side="left", padx=8)
-    effect_box = tk.Frame(root)
+    tabs = ctk.CTkTabview(root, fg_color=CARD, corner_radius=16, segmented_button_selected_color=ACCENT,
+                          segmented_button_selected_hover_color=ACCENT_HOVER, segmented_button_unselected_color=CARD_LIGHT)
+    tabs.pack(fill="both", expand=True, padx=24, pady=(14, 8))
+    for name in ("Media", "Music", "Style", "Export"):
+        tabs.add(name)
+
+    # ---- Media
+    m = tabs.tab("Media")
+    box = card(m)
+    box.pack(fill="x", padx=12, pady=12)
+    heading(box, "Photos and videos")
+    row = line(box)
+    secondary(row, "Choose folder", pick_folder, 150).pack(side="left")
+    ctk.CTkLabel(row, textvariable=media_info, text_color=TEXT).pack(side="left", padx=16)
+    row = line(box)
+    ctk.CTkLabel(row, text="Format", text_color=MUTED, width=110, anchor="w").pack(side="left")
+    ctk.CTkSegmentedButton(row, values=["9:16", "1:1"], variable=shape).pack(side="left")
+    row = line(box)
+    ctk.CTkLabel(row, text="Photos order", text_color=MUTED, width=110, anchor="w").pack(side="left")
+    ctk.CTkSegmentedButton(row, values=list(SORTS), variable=photo_order).pack(side="left")
+    row = line(box)
+    ctk.CTkLabel(row, text="Videos order", text_color=MUTED, width=110, anchor="w").pack(side="left")
+    ctk.CTkSegmentedButton(row, values=list(SORTS), variable=video_order).pack(side="left")
+
+    box = card(m)
+    box.pack(fill="x", padx=12, pady=(0, 12))
+    heading(box, "Videos")
+    row = line(box)
+    ctk.CTkSwitch(row, text="Mute videos", variable=mute).pack(side="left")
+    ctk.CTkLabel(row, text="Clip length (sec)", text_color=MUTED).pack(side="left", padx=(24, 8))
+    ctk.CTkEntry(row, textvariable=clip_sec, width=70).pack(side="left")
+    secondary(row, "Trim videos", lambda: trim_window(root, folder.get(), trims, trim_note), 150).pack(side="left", padx=24)
+    ctk.CTkLabel(row, textvariable=trim_note, text_color=MUTED).pack(side="left")
+
+    box = card(m)
+    box.pack(fill="x", padx=12, pady=(0, 12))
+    heading(box, "Always first and last")
+    first, first_hold = photo_row(box, "First photo")
+    last, last_hold = photo_row(box, "Last photo")
+
+    # ---- Music
+    s = tabs.tab("Music")
+    box = card(s)
+    box.pack(fill="x", padx=12, pady=12)
+    heading(box, "Song")
+    row = line(box)
+    secondary(row, "Choose audio", pick_audio, 150).pack(side="left")
+    ctk.CTkLabel(row, textvariable=audio_name, text_color=TEXT).pack(side="left", padx=16)
+    row = line(box)
+    ctk.CTkLabel(row, text="Start (min:sec)", text_color=MUTED).pack(side="left")
+    ctk.CTkEntry(row, textvariable=start, width=90).pack(side="left", padx=(8, 20))
+    ctk.CTkLabel(row, text="End (min:sec)", text_color=MUTED).pack(side="left")
+    ctk.CTkEntry(row, textvariable=end, width=90).pack(side="left", padx=8)
+
+    box = card(s)
+    box.pack(fill="x", padx=12, pady=(0, 12))
+    heading(box, "Beat and speed")
+    row = line(box)
+    ctk.CTkLabel(row, text="Song BPM", text_color=MUTED).pack(side="left")
+    ctk.CTkEntry(row, textvariable=bpm, width=90, placeholder_text="auto").pack(side="left", padx=8)
+    secondary(row, "Check BPM", check_bpm, 130).pack(side="left", padx=8)
+    row = line(box)
+    ctk.CTkLabel(row, text="Photo speed", text_color=MUTED).pack(side="left")
+    ctk.CTkSegmentedButton(row, values=["Auto", "Own"], variable=speed).pack(side="left", padx=8)
+    ctk.CTkEntry(row, textvariable=photo_bpm, width=90, placeholder_text="photos/min").pack(side="left", padx=8)
+    hint(row, "Auto follows the beat. Own uses your own photos per minute.").pack(side="left", padx=12)
+
+    # ---- Style
+    s = ctk.CTkScrollableFrame(tabs.tab("Style"), fg_color="transparent")
+    s.pack(fill="both", expand=True)
+    grid = ctk.CTkFrame(s, fg_color="transparent")
+    grid.pack(fill="x", padx=6, pady=6)
+    for i, (name, (desc, _)) in enumerate(STYLE_PRESETS.items()):
+        ctk.CTkButton(grid, text=f"{name}\n{desc}", width=430, height=92, corner_radius=16, fg_color=CARD,
+                      hover_color=ACCENT, text_color=TEXT, font=ctk.CTkFont(size=14),
+                      command=lambda n=name: apply_style(n)).grid(row=i // 2, column=i % 2, padx=6, pady=6)
+    box = card(s)
+    box.pack(fill="x", padx=6, pady=(6, 12))
+    heading(box, "Effects")
+    effect_grid = ctk.CTkFrame(box, fg_color="transparent")
+    effect_grid.pack(fill="x", padx=18)
     for i, name in enumerate(EFFECTS):
-        cell = tk.Frame(effect_box)
-        cell.grid(row=i % 5, column=i // 5, sticky="w")
-        tk.Checkbutton(cell, text=name, variable=ticks[name], width=15, anchor="w").pack(side="left")
+        cell = ctk.CTkFrame(effect_grid, fg_color="transparent")
+        cell.grid(row=i % 5, column=i // 5, sticky="w", padx=(0, 28), pady=4)
+        ctk.CTkCheckBox(cell, text=name, variable=ticks[name], width=170).pack(side="left")
         if name in STRENGTH:
-            menu = tk.OptionMenu(cell, levels[name], *labels(name))
-            menu.config(width=7)
-            menu.pack(side="left")
+            ctk.CTkSegmentedButton(cell, variable=levels[name], values=labels(name)).pack(side="left", padx=4)
+    heading(box, "Look")
+    sliders = ctk.CTkFrame(box, fg_color="transparent")
+    sliders.pack(fill="x", padx=18)
+    for text, var, command in (("Enhance", enh, soon), ("Vignette", vig, soon), ("Stack randomness", chaos, None),
+                               ("Collage overlap", lap, None)):
+        col = ctk.CTkFrame(sliders, fg_color="transparent")
+        col.pack(side="left", fill="x", expand=True, padx=(0, 16))
+        ctk.CTkLabel(col, text=text, text_color=MUTED).pack(anchor="w")
+        ctk.CTkSlider(col, from_=0, to=100, variable=var, command=command, progress_color=ACCENT,
+                      button_color=ACCENT, button_hover_color=ACCENT_HOVER).pack(fill="x", pady=(2, 10))
+    row = line(box)
+    ctk.CTkLabel(row, text="Fade in (sec)", text_color=MUTED).pack(side="left")
+    ctk.CTkEntry(row, textvariable=fade_in, width=70).pack(side="left", padx=(8, 20))
+    ctk.CTkLabel(row, text="Fade out (sec)", text_color=MUTED).pack(side="left")
+    ctk.CTkEntry(row, textvariable=fade_out, width=70).pack(side="left", padx=8)
+    secondary(row, "Reference photo", pick_ref, 160).pack(side="left", padx=20)
+    ctk.CTkLabel(row, textvariable=ref_name, text_color=MUTED).pack(side="left")
 
-    rows = [("Photos / videos", path_row("Pick folder", lambda: folder.set(filedialog.askdirectory()), folder)),
-            ("Audio", path_row("Pick file", pick_audio, audio)),
-            ("Format", format_row),
-            ("Sort", sort_row),
-            ("Start (min:sec)", tk.Entry(root, textvariable=start, width=8)),
-            ("End (min:sec)", tk.Entry(root, textvariable=end, width=8)),
-            ("Audio BPM", bpm_row),
-            ("Photo BPM", speed_row),
-            ("First photo", first_row),
-            ("Last photo", last_row),
-            ("Videos", video_row),
-            ("Reference photo", ref_row),
-            ("Sliders (%)", slider_row),
-            ("Fade", fade_row),
-            ("Effects", effect_box)]
-    for r, (text, widget) in enumerate(rows):
-        tk.Label(root, text=text).grid(row=r, column=0, padx=8, pady=2, sticky="w")
-        widget.grid(row=r, column=1, padx=8, pady=2, sticky="w")
-    go_row = tk.Frame(root)
-    button, bar = tk.Button(go_row, text="Create", command=create), ttk.Progressbar(go_row, length=300, maximum=100)
-    button.pack(side="left")
-    tk.OptionMenu(go_row, quality, *QUALITY).pack(side="left", padx=8)
-    bar.pack(side="left", padx=10)
-    tk.Button(go_row, text="Save preset", command=save_preset).pack(side="left", padx=(16, 4))
-    tk.Button(go_row, text="Load preset", command=load_preset).pack(side="left")
-    go_row.grid(row=len(rows), column=1, pady=6, sticky="w")
-    tk.Label(root, textvariable=status).grid(row=len(rows) + 1, column=1, padx=8, sticky="w")
-    tk.Button(root, text="?", width=2, command=lambda: messagebox.showinfo("Help", HELP)).grid(
-        row=0, column=2, padx=8, sticky="ne")
+    # ---- Export
+    e = tabs.tab("Export")
+    box = card(e)
+    box.pack(fill="x", padx=12, pady=12)
+    heading(box, "Quality")
+    row = line(box)
+    ctk.CTkSegmentedButton(row, values=list(QUALITY), variable=quality).pack(side="left")
+    hint(row, "Higher quality makes a bigger file and a slightly slower export.").pack(side="left", padx=18)
+    box = card(e)
+    box.pack(fill="x", padx=12, pady=(0, 12))
+    heading(box, "Presets")
+    row = line(box)
+    secondary(row, "Save preset", save_preset, 160).pack(side="left")
+    secondary(row, "Load preset", load_preset, 160).pack(side="left", padx=12)
+    hint(row, "Saves every setting, and the trimmed parts of each video.").pack(side="left", padx=8)
+
+    soon()
     root.mainloop()
 
 if __name__ == "__main__":
