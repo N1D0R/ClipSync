@@ -13,6 +13,13 @@ except ImportError:
 FACES = hasattr(cv2, "CascadeClassifier")  # OpenCV 5 dropped it, so pip install "opencv-python<5"
 
 FPS, RATE = 30, 22050
+if os.name == "nt":  # the .exe has no console, so every ffmpeg call would open a black window: hide them
+    class _QuietPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+            super().__init__(*args, **kwargs)
+    subprocess.Popen = _QuietPopen
+
 PHOTO_EXT = (".jpg", ".jpeg", ".png")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".3gp")
 SCAN_FPS = 2  # video scan: scores per second of video
@@ -991,6 +998,8 @@ def trim_window(root, folder, trims, note):  # pick the parts of each video that
 
     def close():
         cur["closed"] = True
+        for key in keys:
+            win.unbind_all(key)
         stop()
         note.set(f"{len(trims)} trimmed" if trims else "")
         win.destroy()
@@ -1000,15 +1009,13 @@ def trim_window(root, folder, trims, note):  # pick the parts of each video that
     timeline.bind("<ButtonRelease-1>", release)
     for button in ("<Button-2>", "<Button-3>"):
         timeline.bind(button, remove)
-    win.bind("<space>", lambda e: toggle())
-    win.bind("i", lambda e: mark_in())
-    win.bind("o", lambda e: mark_out())
-    win.bind("<Left>", lambda e: step(-frame_len[cur["p"]]))
-    win.bind("<Right>", lambda e: step(frame_len[cur["p"]]))
-    win.bind("<Shift-Left>", lambda e: step(-1))
-    win.bind("<Shift-Right>", lambda e: step(1))
+    keys = {"<space>": lambda: toggle(), "i": lambda: mark_in(), "o": lambda: mark_out(),
+            "<Left>": lambda: step(-frame_len[cur["p"]]), "<Right>": lambda: step(frame_len[cur["p"]]),
+            "<Shift-Left>": lambda: step(-1), "<Shift-Right>": lambda: step(1)}
+    for key, action in keys.items():  # bound to the whole app, so they work wherever the focus is in this window
+        win.bind_all(key, lambda e, action=action: action() if not cur["closed"] else None)
     win.protocol("WM_DELETE_WINDOW", close)
-    win.after(150, win.focus_force)
+    win.after(200, lambda: (win.lift(), win.focus_force()))
     refresh()
     seek(0.0)
     tick()
